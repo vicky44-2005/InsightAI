@@ -8,9 +8,15 @@ from modules.database import (
 )
 
 
-def render_user_management():
+def render_user_management(user):
+
+    # Verify administrator access
+    if not user or user.get("role") != "admin":
+        st.error("Access denied. Administrator privileges required.")
+        return
 
     st.header("User Management")
+    st.write("Manage registered InsightAI users.")
 
     total, active, inactive = get_user_statistics()
 
@@ -30,38 +36,39 @@ def render_user_management():
         st.info("No registered users found.")
         return
 
-    for user in users:
+    for user_record in users:
 
         with st.container(border=True):
 
             col1, col2 = st.columns([3, 1])
 
             with col1:
-                st.write(f"**{user['name']}**")
-                st.caption(user["email"])
-                st.caption(f"Account ID: {user['id']}")
 
-                if user["is_active"]:
+                st.write(f"**{user_record['name']}**")
+                st.caption(user_record["email"])
+                st.caption(f"Account ID: {user_record['id']}")
+
+                if user_record["is_active"]:
                     st.success("Active")
                 else:
                     st.warning("Inactive")
 
             with col2:
 
-                if user["is_active"]:
+                if user_record["is_active"]:
 
                     if st.button(
                         "Deactivate",
-                        key=f"deactivate_{user['id']}"
+                        key=f"deactivate_{user_record['id']}"
                     ):
-                        update_user_status(user["id"], False)
+                        update_user_status(user_record["id"], False)
                         st.rerun()
 
                 else:
 
                     if st.button(
                         "Activate",
-                        key=f"activate_{user['id']}"
+                        key=f"activate_{user_record['id']}"
                     ):
-                        update_user_status(user["id"], True)
+                        update_user_status(user_record["id"], True)
                         st.rerun()

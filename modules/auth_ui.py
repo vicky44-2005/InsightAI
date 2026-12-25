@@ -38,6 +38,7 @@ def render_initial_admin_setup():
                 st.error("Passwords do not match.")
 
             else:
+
                 success, message = create_initial_admin(
                     name, email, password
                 )
@@ -45,6 +46,7 @@ def render_initial_admin_setup():
                 if success:
                     st.success(message)
                     st.rerun()
+
                 else:
                     st.error(message)
 
@@ -56,33 +58,55 @@ def render_login_page():
     st.title("Welcome to InsightAI")
     st.write("AI-Powered Business Intelligence Platform")
 
+    if st.session_state.pop("registration_success", False):
+        st.success(
+            "Your account has been created successfully! "
+            "Please log in."
+        )
+
     login_tab, register_tab = st.tabs(["Login", "Register"])
 
     with login_tab:
 
-        with st.form("login_form"):
+        left, center, right = st.columns([1, 1.2, 1])
 
-            email = st.text_input("Email")
-            password = st.text_input("Password", type="password")
+        with center:
 
-            submitted = st.form_submit_button("Login")
+            with st.form("login_form"):
 
-            if submitted:
+                email = st.text_input("Email")
 
-                user = authenticate_user(email, password)
+                password = st.text_input(
+                    "Password",
+                    type="password"
+                )
 
-                if user:
-                    st.session_state["user"] = dict(user)
-                    st.rerun()
-                else:
-                    st.error("Invalid email or password.")
+                submitted = st.form_submit_button(
+                    "Login",
+                    use_container_width=True
+                )
+
+                if submitted:
+
+                    user = authenticate_user(email, password)
+
+                    if user:
+                        st.session_state["user"] = dict(user)
+                        st.rerun()
+
+                    else:
+                        st.error("Invalid email or password.")
 
     with register_tab:
 
         with st.form("register_form"):
 
             name = st.text_input("Full Name")
-            email = st.text_input("Email", key="register_email")
+
+            email = st.text_input(
+                "Email",
+                key="register_email"
+            )
 
             password = st.text_input(
                 "Password",
@@ -100,22 +124,23 @@ def render_login_page():
 
             if submitted:
 
-                if password != confirm:
+                if not name.strip() or not email.strip():
+                    st.error("Enter your name and email.")
+
+                elif password != confirm:
                     st.error("Passwords do not match.")
 
                 else:
+
                     success, message = register_user(
                         name, email, password
                     )
 
                     if success:
-                        st.success(message)
+                        st.session_state["registration_success"] = True
+                        st.rerun()
+
                     else:
                         st.error(message)
 
-
-def logout():
-
-    if st.sidebar.button("Logout"):
-        st.session_state.pop("user", None)
-        st.rerun()
+    

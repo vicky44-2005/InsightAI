@@ -3,582 +3,692 @@ import json
 import re
 import pandas as pd
 
-from modules.gemini_engine import get_gemini_client, MODEL_NAME
+from modules.gemini_engine import generate_content_with_retry
 
 
-# --------------------------------------------------
-# 1. GEMINI QUESTION UNDERSTANDING
-# --------------------------------------------------
+def get_dataset_schema(data):
+    schema = []
+
+    for column in data.columns:
+        series = data[column]
+
+        schema.append({
+            "column": str(column),
+            "data_type": str(series.dtype),
+            "non_empty_values": int(series.notna().sum()),
+            "sample_values": [
+                str(value) for value in series.dropna().unique()[:15]
+            ]
+        })
+
+    return schema
+
+
+def get_local_answer(data, question):
+    q = question.lower().strip()
+
+    # Detect the requested number of rows
+    row_match = re.search(r"\b(\d+)\b", q)
+    number = int(row_match.group(1)) if row_match else 5
+    number = max(1, min(number, 50))
+
+    row_words = [
+        "row", "rows", "record", "records",
+        "entries", "entry", "data"
+    ]
+
+    has_row_request = any(word in q for word in row_words)
+
+    # --------------------------------------------------
+    # MIDDLE ROWS
+    # --------------------------------------------------
+    if has_row_request and any(word in q for word in [
+        "middle", "mid", "center", "centre"
+    ]):
+        total_rows = len(data)
+
+        if total_rows == 0:
+            return "The dataset is empty."
+
+        number = min(number, total_rows)
+
+        start = (total_rows - number) // 2
+        end = start + number
+
+        middle_data = data.iloc[start:end].copy()
+
+        return {
+            "type": "dataframe",
+            "data": middle_data,
+            "message": (
+                f"Showing the middle {len(middle_data)} rows "
+                f"(rows {start + 1} to {end} of {total_rows})."
+            )
+        }
+
+    # --------------------------------------------------
+    # FIRST ROWS
+    # --------------------------------------------------
+    if any(word in q for word in [
+        "first", "top", "beginning", "start", "initial"
+    ]) and has_row_request:
+
+        result = data.head(number).copy()
+
+        return {
+            "type": "dataframe",
+            "data": result,
+            "message": f"Showing the first {len(result)} rows."
+        }
+
+    # --------------------------------------------------
+    # LAST ROWS
+    # --------------------------------------------------
+    if any(word in q for word in [
+        "last", "bottom", "latest", "ending", "end"
+    ]) and has_row_request:
+
+        result = data.tail(number).copy()
+
+        return {
+            "type": "dataframe",
+            "data": result,
+            "message": f"Showing the last {len(result)} rows."
+        }
+
+    # --------------------------------------------------
+    # ROW COUNT
+    # --------------------------------------------------
+    if any(phrase in q for phrase in [
+        "how many rows",
+        "number of rows",
+        "row count",
+        "total rows",
+        "total records",
+        "how many records",
+        "record count"
+    ]):
+        return f"The dataset contains {len(data):,} rows."
+
+    # --------------------------------------------------
+    # COLUMN COUNT
+    # --------------------------------------------------
+    if any(phrase in q for phrase in [
+        "how many columns",
+        "number of columns",
+        "column count",
+        "total columns"
+    ]):
+        return f"The dataset contains {len(data.columns)} columns."
+
+    # --------------------------------------------------
+    # SUMMARY
+    # --------------------------------------------------
+    if "summary" in q or "describe" in q:
+        return data.describe(include="all").to_string()
+
+    # --------------------------------------------------
+    # MISSING VALUES
+    # --------------------------------------------------
+    if "missing values" in q or "null values" in q:
+        return data.isnull().sum().to_string()
+
+    # --------------------------------------------------
+    # VIP CUSTOMER ANALYSIS
+    # --------------------------------------------------
+    if "vip" in q:
+
+        vip_column = next(
+            (
+                col for col in data.columns
+                if data[col].astype(str).str.contains(
+                    "VIP", case=False, na=False
+                ).any()
+            ),
+            None
+        )
+
+        if vip_column is None:
+            return "No VIP category was found in the dataset."
+
+        vip_data = data[
+            data[vip_column].astype(str).str.contains(
+                "VIP", case=False, na=False
+            )
+        ]
+
+        location_col = next(
+            (
+                col for col in data.columns
+                if any(word in str(col).lower()
+                       for word in ["region", "country", "state"])
+            ),
+            None
+        )
+
+        if location_col is None:
+            return "No country, region or state column was found."
+
+        counts = vip_data[location_col].value_counts()
+
+        if counts.empty:
+            return "No location information is available for VIP customers."
+
+        return (
+            f"VIP customers by {location_col}:\n"
+            f"{counts.to_string()}\n\n"
+            f"Highest concentration: {counts.index[0]} "
+            f"({counts.iloc[0]} VIP customers)."
+        )
+
+    # --------------------------------------------------
+    # REGION / COUNTRY / STATE ANALYSIS
+    # --------------------------------------------------
+    if any(word in q for word in ["region", "country", "state"]) and any(
+        word in q for word in [
+            "volume", "customer", "highest", "concentration", "most"
+        ]
+    ):
+
+        location_col = next(
+            (
+                col for col in data.columns
+                if any(word in str(col).lower()
+                       for word in ["region", "country", "state"])
+                and (
+                    ("country" in q and "country" in str(col).lower())
+                    or ("region" in q and "region" in str(col).lower())
+                    or ("state" in q and "state" in str(col).lower())
+                )
+            ),
+            None
+        )
+
+        if location_col is not None:
+
+            counts = data[location_col].value_counts()
+
+            if not counts.empty:
+                return (
+                    f"Customer volume by {location_col}:\n"
+                    f"{counts.to_string()}\n\n"
+                    f"Highest: {counts.index[0]} "
+                    f"with {counts.iloc[0]} records."
+                )
+
+    # --------------------------------------------------
+    # GENDER DISTRIBUTION
+    # --------------------------------------------------
+    if any(word in q for word in [
+        "gender", "breakdown", "distribution"
+    ]):
+
+        target_col = next(
+            (
+                col for col in data.columns
+                if "gender" in str(col).lower()
+            ),
+            None
+        )
+
+        if target_col is not None:
+
+            counts = data[target_col].value_counts()
+            percentages = data[target_col].value_counts(
+                normalize=True
+            ) * 100
+
+            result = pd.DataFrame({
+                "Count": counts,
+                "Percentage": percentages.round(2)
+            })
+
+            return {
+                "type": "dataframe",
+                "data": result.reset_index(),
+                "message": f"Breakdown of {target_col}"
+            }
+
+    return None
+
 
 def understand_question(data, question):
+    schema = get_dataset_schema(data)
 
-    if data is None or data.empty:
-        raise ValueError("The dataset is empty.")
-
-    if not question or not question.strip():
-        raise ValueError("Please enter a question.")
+    # Smaller sample to reduce unnecessary prompt size
+    sample = data.head(10).to_csv(index=False)
 
     prompt = f"""
 You are the question understanding engine of InsightAI.
 
-Understand the user's question in ANY language, including
-English, Tamil, Tanglish, Hindi and mixed languages.
+Convert the user's question into a structured JSON analysis plan.
 
-Identify the data operation needed.
+The dataset can be about any subject.
+Use only actual column names from the schema.
+Understand natural language, synonyms and spelling mistakes.
 
 Available operations:
-- summary
-- average
-- sum
-- maximum
-- minimum
-- count
-- top
-- bottom
-- filter
-- missing
-- unique
-- correlation
-- group_sum
-- group_average
-- unsupported
+summary, count, average, sum, minimum, maximum,
+median, mode, unique, missing, top, bottom, filter,
+group_count, group_average, group_sum, correlation.
 
-Return ONLY valid JSON.
+Return only valid JSON using this structure:
 
-JSON format:
 {{
-  "operation": "average",
-  "column": "Sales",
-  "group_column": null,
-  "limit": 5,
-  "filter_operator": null,
-  "filter_value": null,
-  "language": "Tamil",
-  "clarification": null
+    "tasks": [
+        {{
+            "operation": "average",
+            "column": "actual_column_name",
+            "columns": [],
+            "group_by": null,
+            "filters": [],
+            "limit": 5
+        }}
+    ]
 }}
 
+Filter structure:
+{{"column": "actual_column_name", "operator": "contains", "value": "VIP"}}
+
+Supported filter operators:
+equals, not_equals, contains, not_contains,
+greater_than, greater_equal, less_than, less_equal, in.
+
 Rules:
-1. Use exact column names from the dataset.
-2. Do not invent column names.
-3. Understand natural language and informal questions.
-4. If a required column is unclear, use unsupported.
-5. Never generate Python code or SQL.
-6. Choose the most suitable operation.
+- Numeric operations require a numeric column.
+- Top and bottom require a column and limit.
+- group_count requires group_by.
+- group_average and group_sum require column and group_by.
+- Correlation requires at least two numeric columns.
+- Use multiple tasks for multiple questions.
+- Do not invent columns.
+- Return an empty tasks list if the dataset cannot answer the question.
 
-Dataset columns:
-{list(data.columns)}
+Dataset rows: {len(data)}
+Dataset columns: {len(data.columns)}
 
-Dataset data types:
-{data.dtypes.to_string()}
+Schema:
+{json.dumps(schema, indent=2)}
+
+Sample:
+{sample}
 
 User question:
 {question}
 """
 
-    client = get_gemini_client()
-
-    response = client.models.generate_content(
-        model=MODEL_NAME,
+    response = generate_content_with_retry(
         contents=prompt,
         config={
             "temperature": 0,
-            "max_output_tokens": 500,
+            "max_output_tokens": 1500,
             "response_mime_type": "application/json"
         }
     )
 
     if not response.text:
-        raise ValueError("Gemini returned an empty response.")
+        raise ValueError("The AI question planner returned an empty response.")
 
     result = json.loads(response.text)
 
-    allowed_operations = {
-        "summary", "average", "sum", "maximum",
-        "minimum", "count", "top", "bottom",
-        "filter", "missing", "unique",
-        "correlation", "group_sum",
-        "group_average", "unsupported"
-    }
+    if not isinstance(result, dict):
+        raise ValueError("Invalid analysis plan returned by AI.")
 
-    if result.get("operation") not in allowed_operations:
-        raise ValueError("The requested operation is not supported.")
+    tasks = result.get("tasks", [])
 
-    return result
+    if not isinstance(tasks, list):
+        raise ValueError("Invalid tasks returned by AI.")
+
+    return tasks
 
 
-# --------------------------------------------------
-# 2. FORMAT DATAFRAME AS A MARKDOWN TABLE
-# --------------------------------------------------
+def apply_filters(data, filters):
+    filtered = data.copy()
 
-def format_table(data):
+    if not isinstance(filters, list):
+        return filtered
 
-    if data.empty:
-        return "No records found."
+    for condition in filters:
 
-    headers = "| " + " | ".join(
-        str(col) for col in data.columns
-    ) + " |"
+        if not isinstance(condition, dict):
+            continue
 
-    separator = "| " + " | ".join(
-        ["---"] * len(data.columns)
-    ) + " |"
+        column = condition.get("column")
+        operator = condition.get("operator")
+        value = condition.get("value")
 
-    rows = []
+        if column not in filtered.columns:
+            raise ValueError(f"Column '{column}' does not exist.")
 
-    for _, row in data.iterrows():
+        series = filtered[column]
 
-        values = []
-
-        for value in row:
-
-            if pd.isna(value):
-                value = ""
-
-            value = str(value)
-            value = value.replace("|", "\\|")
-            value = value.replace("\n", " ")
-
-            values.append(value)
-
-        rows.append("| " + " | ".join(values) + " |")
-
-    return "\n".join([headers, separator] + rows)
-
-
-# --------------------------------------------------
-# 3. HANDLE SIMPLE QUESTIONS WITHOUT GEMINI
-# --------------------------------------------------
-
-
-def handle_simple_question(data, question):
-
-    text = question.lower().strip()
-
-    # Detect language
-    is_tamil = any("\u0B80" <= char <= "\u0BFF" for char in text)
-
-    # 1. Show first N records
-    patterns = [
-        r"\b(?:show\s+me\s+)?(?:the\s+)?(?:top|first)\s+(\d+)\s+(?:records?|rows?)\b",
-        r"\b(?:show|display)\s+(\d+)\s+(?:records?|rows?)\b"
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, text)
-
-        if match:
-            limit = max(1, min(int(match.group(1)), 50))
-            result = data.head(limit)
-            return (
-                f"Here are the first {len(result)} records:\n\n"
-                + format_table(result)
+        if operator == "contains":
+            mask = series.astype(str).str.contains(
+                re.escape(str(value)),
+                case=False,
+                na=False
             )
 
-    # 2. Count records
-    count_words = [
-        "how many rows", "how many records",
-        "total records", "number of records",
-        "record count", "row count",
-        "ethana records", "ethana rows",
-        "evlo records", "evlo rows",
-        "மொத்த பதிவுகள்", "எத்தனை பதிவுகள்",
-        "எத்தனை வரிசைகள்"
-    ]
-
-    if any(word in text for word in count_words):
-        return f"Total records / மொத்த பதிவுகள்: {len(data):,}"
-
-    # 3. Identify calculation operation
-    operation = None
-
-    average_words = [
-        "average", "mean", "sarasari", "saraasari",
-        "சராசரி", "சராசரியாக"
-    ]
-
-    sum_words = [
-        "sum", "total", "motham", "மொத்தம்",
-        "மொத்த", "கூட்டுத்தொகை"
-    ]
-
-    maximum_words = [
-        "maximum", "max", "highest", "highest value",
-        "largest", "adhigam", "adhigamaana",
-        "அதிகபட்சம்", "அதிகமான", "மிக அதிகம்"
-    ]
-
-    minimum_words = [
-        "minimum", "min", "lowest", "smallest",
-        "kuraivu", "kuraindha", "குறைந்தபட்சம்",
-        "குறைவான", "மிகக் குறைவு"
-    ]
-
-    if any(word in text for word in average_words):
-        operation = "average"
-
-    elif any(word in text for word in sum_words):
-        operation = "sum"
-
-    elif any(word in text for word in maximum_words):
-        operation = "maximum"
-
-    elif any(word in text for word in minimum_words):
-        operation = "minimum"
-
-    if operation is None:
-        return None
-
-    # 4. Find the dataset column
-    normalized_question = re.sub(
-        r"[^a-z0-9]+", " ", text
-    ).strip()
-
-    matched_column = None
-
-    aliases = {
-        "Shares Traded": [
-            "shares", "volume", "traded shares",
-            "shares traded"
-        ],
-        "Turnover (₹ Cr)": [
-            "turnover", "turnover cr"
-        ],
-        "Close": ["close", "closing"],
-        "Open": ["open", "opening"],
-        "High": ["high"],
-        "Low": ["low"]
-    }
-
-    for col in sorted(data.columns, key=lambda x: len(str(x)), reverse=True):
-
-        normalized_column = re.sub(
-            r"[^a-z0-9]+", " ", str(col).lower()
-        ).strip()
-
-        if normalized_column:
-            pattern = (
-                r"(?<![a-z0-9])"
-                + re.escape(normalized_column)
-                + r"(?![a-z0-9])"
+        elif operator == "not_contains":
+            mask = ~series.astype(str).str.contains(
+                re.escape(str(value)),
+                case=False,
+                na=False
             )
 
-            if re.search(pattern, normalized_question):
-                matched_column = col
-                break
+        elif operator == "equals":
+            mask = series.astype(str).str.lower() == str(value).lower()
 
-    # Try common column aliases
-    if matched_column is None:
+        elif operator == "not_equals":
+            mask = series.astype(str).str.lower() != str(value).lower()
 
-        for col, column_aliases in aliases.items():
+        elif operator in (
+            "greater_than", "greater_equal", "less_than", "less_equal"
+        ):
 
-            actual_column = next(
-                (c for c in data.columns
-                 if str(c).lower() == col.lower()),
-                None
+            numeric_series = pd.to_numeric(series, errors="coerce")
+            numeric_value = float(value)
+
+            if operator == "greater_than":
+                mask = numeric_series > numeric_value
+
+            elif operator == "greater_equal":
+                mask = numeric_series >= numeric_value
+
+            elif operator == "less_than":
+                mask = numeric_series < numeric_value
+
+            else:
+                mask = numeric_series <= numeric_value
+
+        elif operator == "in":
+
+            values = value if isinstance(value, list) else [value]
+
+            mask = series.astype(str).str.lower().isin(
+                [str(item).lower() for item in values]
             )
 
-            if actual_column is None:
-                continue
+        else:
+            raise ValueError(f"Unsupported filter operator: {operator}")
 
-            for alias in column_aliases:
+        filtered = filtered[mask]
 
-                if re.search(
-                    r"(?<![a-z0-9])" + re.escape(alias) +
-                    r"(?![a-z0-9])",
-                    normalized_question
-                ):
-                    matched_column = actual_column
-                    break
+    return filtered
 
-            if matched_column is not None:
-                break
 
-    if matched_column is None:
-        return None
+def execute_task(data, task):
+    operation = task.get("operation")
+    column = task.get("column")
+    columns = task.get("columns") or []
+    group_by = task.get("group_by")
 
-    # 5. Perform calculation using Pandas
-    numeric_data = pd.to_numeric(
-        data[matched_column], errors="coerce"
-    ).dropna()
+    limit = task.get("limit", 5)
 
-    if numeric_data.empty:
-        return f"No numeric values found in {matched_column}."
+    if not isinstance(limit, int):
+        limit = 5
 
-    if operation == "average":
-        value = numeric_data.mean()
-        label = "சராசரி" if is_tamil else "Average"
+    limit = max(1, min(limit, 50))
 
-    elif operation == "sum":
-        value = numeric_data.sum()
-        label = "மொத்தம்" if is_tamil else "Total"
+    filtered = apply_filters(data, task.get("filters", []))
 
-    elif operation == "maximum":
-        value = numeric_data.max()
-        label = "அதிகபட்சம்" if is_tamil else "Maximum"
+    # COUNT
+    if operation == "count":
+        return f"Number of records: {len(filtered)}"
 
-    else:
-        value = numeric_data.min()
-        label = "குறைந்தபட்சம்" if is_tamil else "Minimum"
-
-    return f"{label} of {matched_column}: {value:,.2f}"
-
-# --------------------------------------------------
-# 4. EXECUTE DATASET OPERATIONS
-# --------------------------------------------------
-
-def execute_question(data, intent):
-
-    operation = intent["operation"]
-    column = intent.get("column")
-    limit = intent.get("limit", 5)
-
+    # SUMMARY
     if operation == "summary":
+        return filtered.describe(include="all").to_string()
 
-        return {
-            "rows": len(data),
-            "columns": len(data.columns),
-            "column_names": list(data.columns),
-            "missing_values": int(data.isna().sum().sum()),
-            "duplicate_rows": int(data.duplicated().sum())
-        }
-
+    # MISSING VALUES
     if operation == "missing":
 
-        return data.isna().sum().to_dict()
+        if column:
+            if column not in filtered.columns:
+                raise ValueError(f"Unknown column: {column}")
 
-    if operation == "count":
+            return (
+                f"Missing values in {column}: "
+                f"{filtered[column].isna().sum()}"
+            )
 
-        return {"total_records": len(data)}
+        return filtered.isnull().sum().to_string()
 
-    if operation in {"average", "sum", "maximum", "minimum"}:
+    # FILTER
+    if operation == "filter":
+        return {
+            "type": "dataframe",
+            "data": filtered.head(limit).copy(),
+            "message": f"Showing {min(limit, len(filtered))} matching records."
+        }
 
-        if column not in data.columns:
-            raise ValueError("The requested column was not found.")
+    # UNIQUE
+    if operation == "unique":
 
-        numeric_data = pd.to_numeric(
-            data[column],
+        if column:
+            if column not in filtered.columns:
+                raise ValueError(f"Unknown column: {column}")
+
+            values = filtered[column].dropna().unique()
+
+            return (
+                f"Unique values in {column} ({len(values)} total):\n"
+                + ", ".join(map(str, values[:50]))
+            )
+
+        return filtered.nunique().to_string()
+
+    # NUMERIC OPERATIONS
+    if operation in (
+        "average", "sum", "minimum", "maximum", "median", "mode"
+    ):
+
+        if column not in filtered.columns:
+            raise ValueError(f"Unknown column: {column}")
+
+        if operation == "mode":
+
+            values = filtered[column].mode()
+
+            if values.empty:
+                return f"No mode available for {column}."
+
+            return (
+                f"Most frequent value in {column}: "
+                f"{', '.join(map(str, values.tolist()))}"
+            )
+
+        values = pd.to_numeric(
+            filtered[column],
             errors="coerce"
         ).dropna()
 
-        if numeric_data.empty:
-            raise ValueError("This column has no valid numeric values.")
+        if values.empty:
+            return f"No valid numeric values found in {column}."
 
-        if operation == "average":
-            return {
-                "column": column,
-                "average": float(numeric_data.mean())
-            }
-
-        if operation == "sum":
-            return {
-                "column": column,
-                "sum": float(numeric_data.sum())
-            }
-
-        if operation == "maximum":
-            return {
-                "column": column,
-                "maximum": float(numeric_data.max())
-            }
-
-        return {
-            "column": column,
-            "minimum": float(numeric_data.min())
+        operations = {
+            "average": (values.mean, "Average"),
+            "sum": (values.sum, "Total"),
+            "minimum": (values.min, "Minimum"),
+            "maximum": (values.max, "Maximum"),
+            "median": (values.median, "Median")
         }
 
-    if operation in {"top", "bottom"}:
+        function, label = operations[operation]
 
-        if column not in data.columns:
-            raise ValueError("The requested column was not found.")
+        return f"{label} of {column}: {function():,.2f}"
 
-        limit = max(1, min(int(limit), 50))
+    # TOP / BOTTOM
+    if operation in ("top", "bottom"):
 
-        numeric_data = pd.to_numeric(
-            data[column],
+        if column not in filtered.columns:
+            raise ValueError(f"Unknown column: {column}")
+
+        sorted_data = filtered.copy()
+
+        numeric_values = pd.to_numeric(
+            sorted_data[column],
             errors="coerce"
         )
 
-        valid_rows = data.loc[numeric_data.notna()].copy()
-        valid_rows[column] = numeric_data[numeric_data.notna()]
+        if numeric_values.notna().any():
+            sorted_data[column] = numeric_values
 
-        if operation == "top":
+        sorted_data = sorted_data.dropna(subset=[column])
 
-            return valid_rows.nlargest(
-                limit, column
-            ).to_dict(orient="records")
-
-        return valid_rows.nsmallest(
-            limit, column
-        ).to_dict(orient="records")
-
-    if operation == "unique":
-
-        if column not in data.columns:
-            raise ValueError("The requested column was not found.")
+        result = sorted_data.sort_values(
+            by=column,
+            ascending=(operation == "bottom")
+        ).head(limit)
 
         return {
-            "column": column,
-            "unique_values": data[column].dropna().unique().tolist()
+            "type": "dataframe",
+            "data": result,
+            "message": f"Showing {len(result)} records."
         }
 
+    # GROUPED OPERATIONS
+    if operation in ("group_count", "group_average", "group_sum"):
+
+        if group_by not in filtered.columns:
+            raise ValueError(f"Unknown grouping column: {group_by}")
+
+        if operation == "group_count":
+
+            result = (
+                filtered[group_by]
+                .value_counts(dropna=False)
+                .rename_axis(group_by)
+                .reset_index(name="count")
+            )
+
+        else:
+
+            if column not in filtered.columns:
+                raise ValueError(f"Unknown column: {column}")
+
+            temp = filtered[[group_by, column]].copy()
+
+            temp[column] = pd.to_numeric(
+                temp[column],
+                errors="coerce"
+            )
+
+            temp = temp.dropna(subset=[column])
+
+            if temp.empty:
+                return "No valid numeric data available for grouping."
+
+            if operation == "group_average":
+
+                result = (
+                    temp.groupby(group_by, dropna=False)[column]
+                    .mean()
+                    .reset_index(name="average")
+                )
+
+            else:
+
+                result = (
+                    temp.groupby(group_by, dropna=False)[column]
+                    .sum()
+                    .reset_index(name="total")
+                )
+
+            result = result.sort_values(
+                result.columns[-1],
+                ascending=False
+            )
+
+        return {
+            "type": "dataframe",
+            "data": result.head(limit),
+            "message": "Grouped analysis results."
+        }
+
+    # CORRELATION
     if operation == "correlation":
 
-        numeric_data = data.select_dtypes(include="number")
+        if not isinstance(columns, list) or len(columns) < 2:
+            return "At least two columns are required for correlation."
 
-        if numeric_data.shape[1] < 2:
-            raise ValueError(
-                "At least two numeric columns are required."
-            )
+        for name in columns:
+            if name not in filtered.columns:
+                raise ValueError(f"Unknown column: {name}")
 
-        return numeric_data.corr().round(3).to_dict()
-
-    if operation in {"group_sum", "group_average"}:
-
-        group_column = intent.get("group_column")
-
-        if group_column not in data.columns or column not in data.columns:
-            raise ValueError("Required columns were not found.")
-
-        numeric_data = pd.to_numeric(
-            data[column],
+        numeric_data = filtered[columns].apply(
+            pd.to_numeric,
             errors="coerce"
         )
 
-        working_data = data[[group_column]].copy()
-        working_data[column] = numeric_data
+        if len(numeric_data.dropna()) < 2:
+            return "Not enough valid records to calculate correlation."
 
-        if operation == "group_sum":
+        return numeric_data.corr().to_string()
 
-            result = working_data.groupby(
-                group_column
-            )[column].sum()
+    return "This operation is not supported."
 
-        else:
-
-            result = working_data.groupby(
-                group_column
-            )[column].mean()
-
-        return result.to_dict()
-
-    if operation == "filter":
-
-        if column not in data.columns:
-            raise ValueError("The requested column was not found.")
-
-        operator = intent.get("filter_operator")
-        value = intent.get("filter_value")
-
-        if operator not in {
-            "greater_than", "less_than", "equals"
-        }:
-            raise ValueError("The filter condition is unclear.")
-
-        numeric_data = pd.to_numeric(
-            data[column],
-            errors="coerce"
-        )
-
-        try:
-            numeric_value = float(value)
-
-        except (TypeError, ValueError):
-            raise ValueError("The filter value must be numeric.")
-
-        if operator == "greater_than":
-            filtered = data[numeric_data > numeric_value]
-
-        elif operator == "less_than":
-            filtered = data[numeric_data < numeric_value]
-
-        else:
-            filtered = data[numeric_data == numeric_value]
-
-        return {
-            "matching_records": len(filtered),
-            "records": filtered.head(50).to_dict(orient="records")
-        }
-
-    if operation == "unsupported":
-
-        return {
-            "message": intent.get(
-                "clarification",
-                "This question needs clarification."
-            )
-        }
-
-    raise ValueError("This question type is not supported yet.")
-
-
-# --------------------------------------------------
-# 5. MAIN QUESTION ANSWERING FUNCTION
-# --------------------------------------------------
 
 def answer_question(data, question):
 
     if data is None or data.empty:
-        raise ValueError("The dataset is empty.")
+        raise ValueError("The selected dataset is empty.")
 
     if not question or not question.strip():
         raise ValueError("Please enter a question.")
 
-    # First try direct Pandas processing
+    # --------------------------------------------------
+    # STEP 1: HANDLE SIMPLE QUESTIONS LOCALLY
+    # --------------------------------------------------
+    local_answer = get_local_answer(data, question)
 
-    simple_answer = handle_simple_question(data, question)
+    if local_answer is not None:
+        return local_answer
 
-    if simple_answer is not None:
-        return simple_answer
+    # --------------------------------------------------
+    # STEP 2: USE AI FOR MORE COMPLEX QUESTIONS
+    # --------------------------------------------------
+    tasks = understand_question(data, question)
 
-    # Use Gemini for questions needing language understanding
-
-    intent = understand_question(data, question)
-
-    result = execute_question(data, intent)
-
-    # Explain calculated result using Gemini
-
-    prompt = f"""
-You are InsightAI, a multilingual data analyst.
-
-The user asked:
-{question}
-
-The detected language is:
-{intent.get("language", "the user's language")}
-
-The operation performed:
-{intent["operation"]}
-
-The calculated result:
-{json.dumps(result, ensure_ascii=False, default=str)}
-
-Explain this result clearly to the user.
-
-Rules:
-1. Respond in the same language as the user's question.
-2. Support Tamil, Tanglish, Hindi and English.
-3. Never change or invent calculated values.
-4. Explain what the result means.
-5. Present lists clearly.
-6. If clarification is required, ask the user.
-7. Do not claim to have performed analysis that was not done.
-"""
-
-    client = get_gemini_client()
-
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=prompt,
-        config={
-            "temperature": 0.2,
-            "max_output_tokens": 1200
-        }
-    )
-
-    if not response.text:
-        raise ValueError(
-            "InsightAI could not generate an explanation."
+    if not tasks:
+        return (
+            "I could not identify the information needed to answer "
+            "this question from the uploaded dataset. "
+            "Please try rephrasing your question."
         )
 
-    return response.text.strip()
+    results = []
+
+    for index, task in enumerate(tasks, start=1):
+
+        if not isinstance(task, dict):
+            continue
+
+        result = execute_task(data, task)
+
+        if isinstance(result, dict) and result.get("type") == "dataframe":
+
+            results.append({
+                "type": "dataframe",
+                "data": result["data"],
+                "message": result.get(
+                    "message",
+                    "Analysis results"
+                )
+            })
+
+        else:
+
+            results.append({
+                "type": "text",
+                "content": (
+                    f"**Analysis {index}: "
+                    f"{task.get('operation', 'Result')}**\n\n"
+                    f"{result}"
+                )
+            })
+
+    return {
+        "type": "mixed",
+        "results": results
+    }
