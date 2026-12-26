@@ -94,6 +94,12 @@ Access the deployed InsightAI application through Streamlit Community Cloud:
 
 The main objective of InsightAI is to make data analysis easier, faster, and more accessible by combining data processing, visualization, statistical analysis, and AI-powered assistance in a single platform.
 
+## 📸 Application Screenshots
+
+### InsightAI Dashboard
+
+![InsightAI Dashboard](screenshots/dashboard.png)
+
 ## 👩‍💻 Developer
 
 **VIGNESVARI L**
